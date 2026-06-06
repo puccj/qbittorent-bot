@@ -8,6 +8,7 @@ MIN_FREE_MB = 1024  # safety margin for disk guard (in MB)
 # Authorized users (Telegram user IDs)
 AUTHORIZED_USERS_ID = [123456788,
                        123456789]
+NUM_ADMINS = 1  # Number of admin users (the first N in the list)
 
 DOWNLOAD_PATHS = {
     "film": "/home/user/Download/film",

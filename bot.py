@@ -12,6 +12,7 @@ import logging
 import requests
 import asyncio
 import os
+import json
 
 from config import *
 
@@ -29,6 +30,17 @@ def restricted(func):
         if user_id not in AUTHORIZED_USERS_ID:
             await update.message.reply_text("🚫 You are not authorized to use this bot.")
             logging.warning(f"Unauthorized access attempt by {user_id}")
+            return
+        return await func(update, context)
+    return wrapper
+
+def admin_only(func):
+    async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        user_id = update.effective_user.id
+        if user_id not in AUTHORIZED_USERS_ID[:NUM_ADMINS]:  # Assuming the first NUM_ADMINS IDs are admins
+            await update.message.reply_text("🚫 This command is for admin only.")
+            for admin in AUTHORIZED_USERS_ID[:NUM_ADMINS]:  # Notify all admins about the unauthorized attempt
+                await context.bot.send_message(admin, f"⚠️ Unauthorized admin command attempt by {user_id}")
             return
         return await func(update, context)
     return wrapper
@@ -92,6 +104,52 @@ async def add_torrent(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         await update.message.reply_text("Please send a valid magnet link or an xtravel URL.")
 
+# ==== Command: Resume torrent ====
+@admin_only
+async def resume_torrent(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        return await update.message.reply_text("Usage: /resume <part_of_torrent_name>")
+
+    query = " ".join(context.args).lower()
+    matches = [t for t in qbt_client.torrents_info() if query in t.name.lower()]
+
+    if not matches:
+        return await update.message.reply_text("No matching torrent found.")
+    
+    if len(matches) > 1:
+        text = "Multiple torrents found:\n" + "\n".join(f"- {t.name}" for t in matches)
+        return await update.message.reply_text(text)
+    
+    t = matches[0]
+    try:
+        qbt_client.torrents_resume(torrent_hashes=t.hash)
+        await update.message.reply_text(f"✅ Resumed: {t.name}", parse_mode="Markdown")
+    except Exception as e:
+        await update.message.reply_text(f"⚠️ Error resuming torrent:\n`{e}`", parse_mode="Markdown")
+
+# ==== Command: Pause torrent ====
+@admin_only
+async def pause_torrent(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        return await update.message.reply_text("Usage: /pause <part_of_torrent_name>")
+
+    query = " ".join(context.args).lower()
+    matches = [t for t in qbt_client.torrents_info() if query in t.name.lower()]
+
+    if not matches:
+        return await update.message.reply_text("No matching torrent found.")
+    
+    if len(matches) > 1:
+        text = "Multiple torrents found:\n" + "\n".join(f"- {t.name}" for t in matches)
+        return await update.message.reply_text(text)
+    
+    t = matches[0]
+    try:
+        qbt_client.torrents_pause(torrent_hashes=t.hash)
+        await update.message.reply_text(f"⏸️ Paused: {t.name}", parse_mode="Markdown")
+    except Exception as e:
+        await update.message.reply_text(f"⚠️ Error pausing torrent:\n`{e}`", parse_mode="Markdown")
+
 # ==== Message Handler ====
 @restricted
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -148,6 +206,18 @@ async def get_free_space_mb(path="/"):
     stat = os.statvfs(path)
     return (stat.f_bavail * stat.f_frsize) // (1024 * 1024)
 
+PAUSED_FILE = "paused_torrents.json"
+
+def load_paused_torrents():
+    if not os.path.exists(PAUSED_FILE):
+        return set()
+    with open(PAUSED_FILE, "r") as f:
+        return set(json.load(f))
+
+def save_paused_torrents(s):
+    with open(PAUSED_FILE, "w") as f:
+        json.dump(list(s), f)
+
 async def pause_active_downloads(paused_torrents):
     """Pause only torrents that are actively downloading."""
     torrents = qbt_client.torrents_info()
@@ -163,16 +233,19 @@ async def resume_paused_downloads(paused_torrents):
             t = qbt_client.torrents_info(torrent_hashes=torrent_hash)[0]
             t.resume()
             paused_torrents.remove(torrent_hash)
+            save_paused_torrents(paused_torrents)
         except IndexError:
             # Torrent might have been deleted or completed
             paused_torrents.remove(torrent_hash)
+            save_paused_torrents(paused_torrents)
         except Exception as e:
             logging.error(f"Error resuming torrent {torrent_hash}: {e}")
 
+disk_guard_task = None
 async def disk_guard(app):
     """Runs forever in the background, without blocking the bot."""
-    warned_low = False  # send only one alert per low-space event
-    paused_torrents = set()  # Track which torrents were paused
+    warned_low = False
+    paused_torrents = load_paused_torrents()
 
     while True:
         try:
@@ -181,7 +254,8 @@ async def disk_guard(app):
             if free_mb < MIN_FREE_MB:
                 if not warned_low:
                     text = f"⚠️ *Low disk space!* Only *{free_mb} MB* left.\nPausing active downloads."
-                    await app.bot.send_message(AUTHORIZED_USERS_ID[0], text, parse_mode="Markdown") # notify the first authorized user (assumed admin)
+                    for admin in AUTHORIZED_USERS_ID[:NUM_ADMINS]:  # Notify all admins
+                        await app.bot.send_message(admin, text, parse_mode="Markdown")
                     warned_low = True
 
                 await pause_active_downloads(paused_torrents)
@@ -189,7 +263,8 @@ async def disk_guard(app):
             elif free_mb >= MIN_FREE_MB + 500:  # add hysteresis to avoid flapping
                 if paused_torrents:
                     text = f"✅ *Disk space OK!* Resuming paused downloads.\nFree space: *{free_mb} MB*."
-                    await app.bot.send_message(AUTHORIZED_USERS_ID[0], text, parse_mode="Markdown") # notify the first authorized user (assumed admin)
+                    for admin in AUTHORIZED_USERS_ID[:NUM_ADMINS]:  # Notify all admins
+                        await app.bot.send_message(admin, text, parse_mode="Markdown")
                     await resume_paused_downloads(paused_torrents)
 
                 warned_low = False  # reset warning flag when space is OK again
@@ -199,21 +274,37 @@ async def disk_guard(app):
 
         await asyncio.sleep(30)
 
-
 async def on_startup(app):
-    # Start the disk guard task in background
-    app.create_task(disk_guard(app))
+    paused_torrents = load_paused_torrents()
+    if paused_torrents:
+        logging.info(f"Resuming {len(paused_torrents)} torrents that were paused by disk guard.")
+        await resume_paused_downloads(paused_torrents)
 
+    # Start the disk guard task in background
+    global disk_guard_task
+    disk_guard_task = asyncio.create_task(disk_guard(app))
+
+async def on_shutdown(app):
+    global disk_guard_task
+
+    if disk_guard_task:
+        disk_guard_task.cancel()
+        try:
+            await disk_guard_task
+        except asyncio.CancelledError:
+            logging.info("Disk guard task has been cancelled successfully.")
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, filename="bot.log", filemode="a", format="%(asctime)s - %(levelname)s - %(message)s")
 
-    app = ApplicationBuilder().token(BOT_TOKEN).post_init(on_startup).build()
+    app = ApplicationBuilder().token(BOT_TOKEN).post_init(on_startup).post_shutdown(on_shutdown).build()
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("ip", get_ip))
     app.add_handler(CommandHandler("status", status))
     app.add_handler(CommandHandler("addtorrent", add_torrent))
+    app.add_handler(CommandHandler("resume", resume_torrent))
+    app.add_handler(CommandHandler("pause", pause_torrent))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_handler(CallbackQueryHandler(button_click))
 
