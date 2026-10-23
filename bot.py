@@ -92,7 +92,9 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(msg, parse_mode="Markdown")
 
     except Exception as e:
-        await update.message.reply_text(f"⚠️ Error getting status:\n`{e}`", parse_mode="Markdown")
+        import traceback
+        logging.exception("Status command failed")
+        await update.message.reply_text(f"⚠️ Error getting status:\n{type(e).__name__}: {e!r}")
 
 # ==== Command: Add torrent (handled via message) ====
 @restricted
@@ -149,6 +151,29 @@ async def pause_torrent(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"⏸️ Paused: {t.name}", parse_mode="Markdown")
     except Exception as e:
         await update.message.reply_text(f"⚠️ Error pausing torrent:\n`{e}`", parse_mode="Markdown")
+
+# ==== Command: Delete torrent ====
+@admin_only
+async def delete_torrent(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        return await update.message.reply_text("Usage: /delete <part_of_torrent_name>")
+
+    query = " ".join(context.args).lower()
+    matches = [t for t in qbt_client.torrents_info() if query in t.name.lower()]
+
+    if not matches:
+        return await update.message.reply_text("No matching torrent found.")
+    
+    if len(matches) > 1:
+        text = "Multiple torrents found:\n" + "\n".join(f"- {t.name}" for t in matches)
+        return await update.message.reply_text(text)
+    
+    t = matches[0]
+    try:
+        qbt_client.torrents_delete(torrent_hashes=t.hash, delete_files=True)
+        await update.message.reply_text(f"🗑️ Deleted: {t.name}", parse_mode="Markdown")
+    except Exception as e:
+        await update.message.reply_text(f"⚠️ Error deleting torrent:\n`{e}`", parse_mode="Markdown")
 
 # ==== Message Handler ====
 @restricted
@@ -221,10 +246,14 @@ def save_paused_torrents(s):
 async def pause_active_downloads(paused_torrents):
     """Pause only torrents that are actively downloading."""
     torrents = qbt_client.torrents_info()
+    changed = False
     for t in torrents:
-        if t.state in ("downloading", "stalledDL", "metaDL"):
+        if t.state in ("downloading", "stalledDL", "metaDL") and t.hash not in paused_torrents:
             t.pause()
             paused_torrents.add(t.hash)
+            changed = True
+    if changed:
+        save_paused_torrents(paused_torrents)
 
 async def resume_paused_downloads(paused_torrents):
     """Resume torrents that were paused by the disk guard."""
@@ -297,6 +326,10 @@ async def on_shutdown(app):
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, filename="bot.log", filemode="a", format="%(asctime)s - %(levelname)s - %(message)s")
 
+    if FILTER_LOGS:
+        for name in ("httpx", "httpcore", "urllib3"):
+            logging.getLogger(name).addFilter(lambda record: "getUpdates" not in record.getMessage())
+
     app = ApplicationBuilder().token(BOT_TOKEN).post_init(on_startup).post_shutdown(on_shutdown).build()
 
     app.add_handler(CommandHandler("start", start))
@@ -305,6 +338,7 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("addtorrent", add_torrent))
     app.add_handler(CommandHandler("resume", resume_torrent))
     app.add_handler(CommandHandler("pause", pause_torrent))
+    app.add_handler(CommandHandler("delete", delete_torrent))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_handler(CallbackQueryHandler(button_click))
 

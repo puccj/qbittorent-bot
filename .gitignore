@@ -2,3 +2,4 @@
 __pycache__
 config.py
 bot.log
+paused_torrents.json
